@@ -1,5 +1,5 @@
 # --- Build stage ---
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 # Version is injected by Docker Buildx from the workflow (git tag or manual value)
 ARG APP_VERSION=dev
@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     -o semaphore-prometheus-exporter .
 
 # --- Runtime stage ---
-FROM alpine:3.23
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.title="semaphore-prometheus-exporter" \
       org.opencontainers.image.description="Prometheus exporter for Semaphore UI" \
