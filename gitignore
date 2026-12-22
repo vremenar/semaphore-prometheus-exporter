@@ -13,3 +13,7 @@ data/
 
 # Env
 .env
+
+# API
+.agents
+GEMINI.MD
