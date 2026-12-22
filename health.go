@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -25,7 +26,7 @@ func statusFail(msg string) *healthCheck { return &healthCheck{Status: "fail", M
 
 // healthzHandler performs live checks and returns a structured JSON response.
 // Returns HTTP 200 if all checks pass, HTTP 503 if any check fails.
-func healthzHandler(cfg *Config, client *SemaphoreClient, cache *Cache) http.HandlerFunc {
+func healthzHandler(client *SemaphoreClient, cache *Cache) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		checks := map[string]*healthCheck{
 			"semaphore_reachable": nil,
@@ -36,10 +37,10 @@ func healthzHandler(cfg *Config, client *SemaphoreClient, cache *Cache) http.Han
 
 		// --- Check 1: Semaphore reachable + API key valid ---
 		// A successful GET /api/user means the host is reachable AND the token is valid
-		user, err := client.GetUser()
+		user, err := client.GetUserContext(r.Context())
 		if err != nil {
-			// Try to distinguish connection error from auth error
-			checks["semaphore_reachable"] = statusFail(err.Error())
+			slog.Warn("Health check: Semaphore API unreachable", "error", err)
+			checks["semaphore_reachable"] = statusFail("failed to reach Semaphore API")
 			checks["semaphore_api"] = statusFail("could not reach API")
 			checks["api_key_valid"] = statusFail("unknown — API unreachable")
 		} else {
@@ -54,7 +55,7 @@ func healthzHandler(cfg *Config, client *SemaphoreClient, cache *Cache) http.Han
 
 		// --- Check 2: Cache available and populated ---
 		data := cache.Get()
-		if data == nil || data.LastUpdated.IsZero() {
+		if data.LastUpdated.IsZero() {
 			checks["cache"] = statusFail("cache is empty — no successful fetch yet")
 		} else {
 			checks["cache"] = &healthCheck{
@@ -87,6 +88,8 @@ func healthzHandler(cfg *Config, client *SemaphoreClient, cache *Cache) http.Han
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		enc.Encode(resp)
+		if err := enc.Encode(resp); err != nil {
+			slog.Warn("Failed to encode healthz response", "error", err)
+		}
 	}
 }

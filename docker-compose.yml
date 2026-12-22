@@ -3,7 +3,7 @@ services:
     image: vremenar/semaphore-prometheus-exporter:latest
     container_name: semaphore-prometheus-exporter
     ports:
-      - "${EXPORTER_PORT:-9090}:9090"
+      - "127.0.0.1:${EXPORTER_PORT:-9090}:9090"
     environment:
       # --- Required ---
       SEMAPHORE_URL: "${SEMAPHORE_URL}"
@@ -14,6 +14,7 @@ services:
       MAX_EVENTS: "${MAX_EVENTS:-100}"
       HTTP_TIMEOUT: "${HTTP_TIMEOUT:-30s}"
       INSECURE_SKIP_VERIFY: "${INSECURE_SKIP_VERIFY:-false}"
+      EXPOSE_USER_EMAIL: "${EXPOSE_USER_EMAIL:-false}"
       CACHE_FILE: "/opt/semaphore-prometheus-exporter/data/cache.json"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
     volumes:
@@ -26,4 +27,4 @@ services:
       retries: 3
       start_period: 10s
     logging:
-      driver: syslog
+      driver: "${LOG_DRIVER:-json-file}"

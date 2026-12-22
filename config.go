@@ -1,10 +1,13 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,29 +32,49 @@ type Config struct {
 
 	// TLS
 	InsecureSkipVerify bool
+
+	// Privacy / Metrics
+	ExposeUserEmail bool
 }
 
 // LoadConfig reads configuration from environment variables with sensible defaults.
-func LoadConfig() *Config {
+func LoadConfig() (*Config, error) {
+	token := os.Getenv("SEMAPHORE_API_TOKEN")
+	if token == "" {
+		return nil, fmt.Errorf("required environment variable SEMAPHORE_API_TOKEN is not set")
+	}
+
+	rawURL := strings.TrimRight(getEnv("SEMAPHORE_URL", "http://localhost:3000"), "/")
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return nil, fmt.Errorf("invalid SEMAPHORE_URL %q: must be a valid http or https URL", rawURL)
+	}
+
+	maxEvents := getInt("MAX_EVENTS", 100)
+	if maxEvents < 0 {
+		slog.Warn("Negative MAX_EVENTS value, using default", "value", maxEvents, "default", 100)
+		maxEvents = 100
+	}
+
 	cfg := &Config{
-		SemaphoreURL:       getEnv("SEMAPHORE_URL", "http://localhost:3000"),
-		APIToken:           getEnvRequired("SEMAPHORE_API_TOKEN"),
+		SemaphoreURL:       rawURL,
+		APIToken:           token,
 		ListenAddress:      getEnv("LISTEN_ADDRESS", ":9090"),
 		ScrapeInterval:     getDuration("SCRAPE_INTERVAL", 30*time.Minute),
-		MaxEvents:          getInt("MAX_EVENTS", 100),
+		MaxEvents:          maxEvents,
 		CacheFile:          getEnv("CACHE_FILE", "/opt/semaphore-prometheus-exporter/data/cache.json"),
 		HTTPTimeout:        getDuration("HTTP_TIMEOUT", 30*time.Second),
 		InsecureSkipVerify: getBool("INSECURE_SKIP_VERIFY", false),
+		ExposeUserEmail:    getBool("EXPOSE_USER_EMAIL", false),
 	}
 
 	// Ensure cache directory exists
 	dir := filepath.Dir(cfg.CacheFile)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		slog.Error("Failed to create cache directory", "path", dir, "error", err)
-		os.Exit(1)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return nil, fmt.Errorf("creating cache directory %s: %w", dir, err)
 	}
 
-	return cfg
+	return cfg, nil
 }
 
 func getEnv(key, fallback string) string {
@@ -59,15 +82,6 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func getEnvRequired(key string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		slog.Error("Required environment variable is not set", "key", key)
-		os.Exit(1)
-	}
-	return v
 }
 
 func getInt(key string, fallback int) int {

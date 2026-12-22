@@ -114,10 +114,12 @@ All settings are controlled via environment variables:
 | `MAX_EVENTS` | `100` | Number of audit events to fetch and expose |
 | `HTTP_TIMEOUT` | `30s` | Timeout for HTTP requests to Semaphore |
 | `INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate verification (not recommended in production) |
+| `EXPOSE_USER_EMAIL` | `false` | Include user email addresses in `semaphore_user_info` (redacted when `false`) |
 | `CACHE_FILE` | `/opt/semaphore-prometheus-exporter/data/cache.json` | Path of the JSON cache file inside the container |
 | `CACHE_DATA_PATH` | `./data` | **Docker Compose only** — host path mounted as the cache volume |
-| `EXPORTER_PORT` | `9090` | **Docker Compose only** — host port the metrics endpoint is exposed on |
+| `EXPORTER_PORT` | `9090` | **Docker Compose only** — host port the metrics endpoint is exposed on (bound to `127.0.0.1`) |
 | `LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warn`, `error` |
+| `LOG_DRIVER` | `json-file` | **Docker Compose only** — container logging driver (e.g. `json-file`, `syslog`) |
 
 ---
 

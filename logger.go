@@ -121,26 +121,34 @@ func applyAttr(entry map[string]any, a slog.Attr) {
 	case "url":
 		entry["url"] = map[string]any{"full": a.Value.String()}
 	case "http.status":
-		ensureMap(entry, "http")
-		ensureMap(entry["http"].(map[string]any), "response")
-		entry["http"].(map[string]any)["response"].(map[string]any)["status_code"] = a.Value.Any()
+		if httpMap, ok := ensureMap(entry, "http"); ok {
+			if respMap, ok := ensureMap(httpMap, "response"); ok {
+				respMap["status_code"] = a.Value.Any()
+			}
+		}
 	case "duration":
 		entry["event"] = map[string]any{"duration": a.Value.Duration().Nanoseconds()}
 	case "project_id":
-		ensureMap(entry, "labels")
-		entry["labels"].(map[string]any)["project_id"] = a.Value.String()
+		if labelsMap, ok := ensureMap(entry, "labels"); ok {
+			labelsMap["project_id"] = a.Value.String()
+		}
 	case "task_id":
-		ensureMap(entry, "labels")
-		entry["labels"].(map[string]any)["task_id"] = a.Value.String()
+		if labelsMap, ok := ensureMap(entry, "labels"); ok {
+			labelsMap["task_id"] = a.Value.String()
+		}
 	default:
 		entry[a.Key] = a.Value.Any()
 	}
 }
 
-func ensureMap(m map[string]any, key string) {
-	if _, ok := m[key]; !ok {
-		m[key] = map[string]any{}
+func ensureMap(m map[string]any, key string) (map[string]any, bool) {
+	if v, ok := m[key]; ok {
+		sub, isMap := v.(map[string]any)
+		return sub, isMap
 	}
+	sub := map[string]any{}
+	m[key] = sub
+	return sub, true
 }
 
 // setupLogger initialises the global slog logger with the ECS JSON handler.

@@ -207,14 +207,17 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	// Projects
+	projectNameByID := make(map[string]string, len(data.Projects)) // project_id -> project_name
 	for _, p := range data.Projects {
+		pid := strconv.Itoa(p.ID)
+		projectNameByID[pid] = p.Name
 		ch <- prometheus.MustNewConstMetric(
 			c.projectInfoDesc, prometheus.GaugeValue, 1,
-			strconv.Itoa(p.ID), p.Name, p.AlertChat, p.Created,
+			pid, p.Name, p.AlertChat, p.Created,
 		)
 		ch <- prometheus.MustNewConstMetric(
 			c.projectMaxParDesc, prometheus.GaugeValue, float64(p.MaxParallel),
-			strconv.Itoa(p.ID), p.Name,
+			pid, p.Name,
 		)
 	}
 
@@ -305,10 +308,6 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	// Templates — info per template + count per project
-	projectNameByID := make(map[string]string) // project_id -> project_name
-	for _, p := range data.Projects {
-		projectNameByID[strconv.Itoa(p.ID)] = p.Name
-	}
 	projectTemplates := make(map[string]int)
 	for _, tmpl := range data.Templates {
 		pid := strconv.Itoa(tmpl.ProjectID)
@@ -339,7 +338,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(
 			c.scheduleInfoDesc, prometheus.GaugeValue, 1,
 			strconv.Itoa(s.ID),
-			strconv.Itoa(s.ProjectID),
+			pid,
 			strconv.Itoa(s.TemplateID),
 			s.CronFormat,
 			s.Name,
@@ -356,10 +355,15 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	// Users
+	exposeEmail := c.cfg != nil && c.cfg.ExposeUserEmail
 	for _, u := range data.Users {
+		email := ""
+		if exposeEmail {
+			email = u.Email
+		}
 		ch <- prometheus.MustNewConstMetric(
 			c.userInfoDesc, prometheus.GaugeValue, 1,
-			strconv.Itoa(u.ID), u.Name, u.Username, u.Email,
+			strconv.Itoa(u.ID), u.Name, u.Username, email,
 			strconv.FormatBool(u.Admin),
 			strconv.FormatBool(u.External),
 		)
@@ -381,14 +385,14 @@ func (c *Collector) FetchAndCache() error {
 	data.Projects = projects
 	slog.Info("Fetched projects", "count", len(projects))
 
-	// Tasks and Templates per project
+	// Tasks, Templates and Schedules per project
 	for _, p := range projects {
 		tasks, err := c.client.GetTasks(p.ID)
 		if err != nil {
 			slog.Warn("Failed to fetch tasks", "project_id", p.ID, "project_name", p.Name, "error", err)
-			continue
+		} else {
+			data.Tasks = append(data.Tasks, tasks...)
 		}
-		data.Tasks = append(data.Tasks, tasks...)
 
 		templates, err := c.client.GetTemplates(p.ID)
 		if err != nil {

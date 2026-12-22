@@ -26,9 +26,15 @@ LABEL org.opencontainers.image.title="semaphore-prometheus-exporter" \
       org.opencontainers.image.description="Prometheus exporter for Semaphore UI" \
       org.opencontainers.image.source="https://github.com/vremenar/semaphore-prometheus-exporter"
 
-RUN apk update && apk add --no-cache wget
+RUN apk add --no-cache wget && \
+    addgroup -g 10001 -S exporter && \
+    adduser -u 10001 -S -G exporter -H exporter && \
+    mkdir -p /opt/semaphore-prometheus-exporter/data && \
+    chown -R exporter:exporter /opt/semaphore-prometheus-exporter
 
 COPY --from=builder /build/semaphore-prometheus-exporter /semaphore-prometheus-exporter
+
+USER exporter
 
 VOLUME ["/opt/semaphore-prometheus-exporter/data"]
 

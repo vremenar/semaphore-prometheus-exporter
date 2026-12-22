@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"time"
 )
+
+const maxResponseBytes = 50 << 20 // 50 MiB cap for Semaphore API responses
 
 // --- Semaphore API models ---
 
@@ -98,8 +103,12 @@ type SemaphoreClient struct {
 
 // NewSemaphoreClient creates a new API client
 func NewSemaphoreClient(cfg *Config) *SemaphoreClient {
+	if cfg.InsecureSkipVerify {
+		slog.Warn("TLS certificate verification is disabled (INSECURE_SKIP_VERIFY=true)")
+	}
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: cfg.InsecureSkipVerify,
 		},
 	}
@@ -112,9 +121,9 @@ func NewSemaphoreClient(cfg *Config) *SemaphoreClient {
 	}
 }
 
-func (c *SemaphoreClient) get(path string, target interface{}) error {
+func (c *SemaphoreClient) get(ctx context.Context, path string, target interface{}) error {
 	url := fmt.Sprintf("%s/api%s", c.cfg.SemaphoreURL, path)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("creating request: %w", err)
 	}
@@ -131,7 +140,8 @@ func (c *SemaphoreClient) get(path string, target interface{}) error {
 		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, url)
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
+	limited := io.LimitReader(resp.Body, maxResponseBytes)
+	if err := json.NewDecoder(limited).Decode(target); err != nil {
 		return fmt.Errorf("decoding response from %s: %w", url, err)
 	}
 	return nil
@@ -140,28 +150,28 @@ func (c *SemaphoreClient) get(path string, target interface{}) error {
 // GetProjects fetches all projects
 func (c *SemaphoreClient) GetProjects() ([]Project, error) {
 	var projects []Project
-	err := c.get("/projects", &projects)
+	err := c.get(context.Background(), "/projects", &projects)
 	return projects, err
 }
 
 // GetTasks fetches recent tasks for a project
 func (c *SemaphoreClient) GetTasks(projectID int) ([]Task, error) {
 	var tasks []Task
-	err := c.get(fmt.Sprintf("/project/%d/tasks", projectID), &tasks)
+	err := c.get(context.Background(), fmt.Sprintf("/project/%d/tasks", projectID), &tasks)
 	return tasks, err
 }
 
 // GetTemplates fetches templates for a project
 func (c *SemaphoreClient) GetTemplates(projectID int) ([]Template, error) {
 	var templates []Template
-	err := c.get(fmt.Sprintf("/project/%d/templates", projectID), &templates)
+	err := c.get(context.Background(), fmt.Sprintf("/project/%d/templates", projectID), &templates)
 	return templates, err
 }
 
 // GetSchedules fetches schedules for a project
 func (c *SemaphoreClient) GetSchedules(projectID int) ([]Schedule, error) {
 	var schedules []Schedule
-	err := c.get(fmt.Sprintf("/project/%d/schedules", projectID), &schedules)
+	err := c.get(context.Background(), fmt.Sprintf("/project/%d/schedules", projectID), &schedules)
 	return schedules, err
 }
 
@@ -169,8 +179,11 @@ func (c *SemaphoreClient) GetSchedules(projectID int) ([]Schedule, error) {
 // The Semaphore API does not reliably honour the ?limit query parameter,
 // so we apply the limit client-side after receiving the full response.
 func (c *SemaphoreClient) GetEvents(limit int) ([]Event, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	var events []Event
-	if err := c.get("/events", &events); err != nil {
+	if err := c.get(context.Background(), "/events", &events); err != nil {
 		return nil, err
 	}
 	if len(events) > limit {
@@ -182,13 +195,18 @@ func (c *SemaphoreClient) GetEvents(limit int) ([]Event, error) {
 // GetUsers fetches all users (admin only)
 func (c *SemaphoreClient) GetUsers() ([]User, error) {
 	var users []User
-	err := c.get("/users", &users)
+	err := c.get(context.Background(), "/users", &users)
 	return users, err
 }
 
 // GetUser fetches the current authenticated user
 func (c *SemaphoreClient) GetUser() (*User, error) {
+	return c.GetUserContext(context.Background())
+}
+
+// GetUserContext fetches the current authenticated user using the given context.
+func (c *SemaphoreClient) GetUserContext(ctx context.Context) (*User, error) {
 	var user User
-	err := c.get("/user", &user)
+	err := c.get(ctx, "/user", &user)
 	return &user, err
 }

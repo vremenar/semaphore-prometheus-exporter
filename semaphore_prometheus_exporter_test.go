@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 func init() {
@@ -30,7 +34,10 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	t.Setenv("SEMAPHORE_URL", "http://semaphore:3000")
 	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
 
 	if cfg.SemaphoreURL != "http://semaphore:3000" {
 		t.Errorf("expected SemaphoreURL=http://semaphore:3000, got %s", cfg.SemaphoreURL)
@@ -59,7 +66,10 @@ func TestLoadConfig_OverrideFromEnv(t *testing.T) {
 	t.Setenv("LISTEN_ADDRESS", ":8888")
 	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
 
 	if cfg.APIToken != "my-token" {
 		t.Errorf("expected APIToken=my-token, got %s", cfg.APIToken)
@@ -89,7 +99,10 @@ func TestLoadConfig_InvalidDuration_UsesDefault(t *testing.T) {
 	t.Setenv("SCRAPE_INTERVAL", "not-a-duration")
 	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
 	if cfg.ScrapeInterval != 30*time.Minute {
 		t.Errorf("expected fallback 30m, got %s", cfg.ScrapeInterval)
 	}
@@ -100,7 +113,10 @@ func TestLoadConfig_InvalidInt_UsesDefault(t *testing.T) {
 	t.Setenv("MAX_EVENTS", "banana")
 	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
 
-	cfg := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
 	if cfg.MaxEvents != 100 {
 		t.Errorf("expected fallback 100, got %d", cfg.MaxEvents)
 	}
@@ -580,7 +596,7 @@ func TestHealthzEndpoint_Healthy(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
-	healthzHandler(cfg, client, cache).ServeHTTP(rec, req)
+	healthzHandler(client, cache).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d — body: %s", rec.Code, rec.Body.String())
@@ -614,7 +630,7 @@ func TestHealthzEndpoint_Unhealthy(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
-	healthzHandler(cfg, client, cache).ServeHTTP(rec, req)
+	healthzHandler(client, cache).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("expected 503, got %d", rec.Code)
@@ -911,5 +927,481 @@ func TestGetEnv_ReturnsFallback(t *testing.T) {
 
 	if v := getEnv(key, "default"); v != "default" {
 		t.Errorf("expected 'default', got '%s'", v)
+	}
+}
+
+// ─────────────────────────────────────────────
+// Additional QA/UAT & Edge-Case Tests
+// ─────────────────────────────────────────────
+
+func TestLoadConfig_MissingToken_ReturnsError(t *testing.T) {
+	t.Setenv("SEMAPHORE_API_TOKEN", "")
+	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
+
+	cfg, err := LoadConfig()
+	if err == nil {
+		t.Fatal("expected error when SEMAPHORE_API_TOKEN is empty, got nil")
+	}
+	if cfg != nil {
+		t.Errorf("expected nil config on error, got %+v", cfg)
+	}
+}
+
+func TestLoadConfig_NegativeMaxEvents_UsesDefault(t *testing.T) {
+	t.Setenv("SEMAPHORE_API_TOKEN", "tok")
+	t.Setenv("MAX_EVENTS", "-5")
+	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
+	if cfg.MaxEvents != 100 {
+		t.Errorf("expected fallback MaxEvents=100 for negative input, got %d", cfg.MaxEvents)
+	}
+}
+
+func TestClient_GetEvents_NonPositiveLimit(t *testing.T) {
+	called := false
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+	client := NewSemaphoreClient(cfg)
+
+	for _, limit := range []int{0, -1, -100} {
+		events, err := client.GetEvents(limit)
+		if err != nil {
+			t.Fatalf("GetEvents(%d) returned unexpected error: %v", limit, err)
+		}
+		if len(events) != 0 {
+			t.Errorf("GetEvents(%d) expected empty slice, got %d", limit, len(events))
+		}
+	}
+	if called {
+		t.Error("expected no HTTP call when limit <= 0")
+	}
+}
+
+func TestCollector_FetchAndCache_PartialFailureStillFetchesTemplatesAndSchedules(t *testing.T) {
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/projects":
+			json.NewEncoder(w).Encode([]Project{{ID: 1, Name: "P1"}})
+		case "/api/project/1/tasks":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/api/project/1/templates":
+			json.NewEncoder(w).Encode([]Template{{ID: 10, ProjectID: 1, Name: "Deploy"}})
+		case "/api/project/1/schedules":
+			json.NewEncoder(w).Encode([]Schedule{{ID: 20, ProjectID: 1, TemplateID: 10, Name: "Nightly", Active: true}})
+		case "/api/events":
+			json.NewEncoder(w).Encode([]Event{})
+		case "/api/users":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	cfg.CacheFile = tempCacheFile(t)
+	cfg.MaxEvents = 10
+
+	client := NewSemaphoreClient(cfg)
+	cache := NewCache(cfg.CacheFile)
+	collector := NewCollector(cfg, client, cache)
+
+	if err := collector.FetchAndCache(); err != nil {
+		t.Fatalf("FetchAndCache should succeed on partial project/user failures: %v", err)
+	}
+
+	got := cache.Get()
+	if len(got.Templates) != 1 || got.Templates[0].Name != "Deploy" {
+		t.Errorf("expected 1 template despite tasks failure, got %+v", got.Templates)
+	}
+	if len(got.Schedules) != 1 || got.Schedules[0].Name != "Nightly" {
+		t.Errorf("expected 1 schedule despite tasks failure, got %+v", got.Schedules)
+	}
+	if len(got.Users) != 0 {
+		t.Errorf("expected 0 users on 403 forbidden, got %d", len(got.Users))
+	}
+}
+
+func TestNewMux_RootAndNotFound(t *testing.T) {
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	client := NewSemaphoreClient(cfg)
+	cache := NewCache(tempCacheFile(t))
+	indexHTML := []byte("<html><body>ok</body></html>")
+	mux := newMux(client, cache, indexHTML)
+
+	// Expected: GET / returns 200
+	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
+	recRoot := httptest.NewRecorder()
+	mux.ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusOK {
+		t.Errorf("GET / expected 200, got %d", recRoot.Code)
+	}
+
+	// False-positive guard: unknown path must return 404, not 200
+	reqUnknown := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+	recUnknown := httptest.NewRecorder()
+	mux.ServeHTTP(recUnknown, reqUnknown)
+	if recUnknown.Code != http.StatusNotFound {
+		t.Errorf("GET /does-not-exist expected 404, got %d", recUnknown.Code)
+	}
+}
+
+func TestECSHandler_LoggingAndSafety(t *testing.T) {
+	var buf bytes.Buffer
+	h := newECSHandler(&buf, slog.LevelInfo)
+	logger := slog.New(h).With("project_id", "7")
+
+	// False-positive guard: debug must not be enabled at info level
+	if h.Enabled(context.Background(), slog.LevelDebug) {
+		t.Error("expected debug level to be disabled when handler level is info")
+	}
+	// False-negative guard: warn must be enabled at info level
+	if !h.Enabled(context.Background(), slog.LevelWarn) {
+		t.Error("expected warn level to be enabled when handler level is info")
+	}
+
+	// Unexpected input: non-map "http" attribute before "http.status" must not panic
+	logger.Info("request handled",
+		"http", "non-map-value",
+		"http.status", 200,
+		"duration", 150*time.Millisecond,
+		"url", "http://localhost:3000/api/projects",
+		"task_id", "42",
+	)
+
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("expected valid ECS JSON log line, got error %v: %s", err, buf.String())
+	}
+	if entry["message"] != "request handled" {
+		t.Errorf("expected message 'request handled', got %v", entry["message"])
+	}
+	labels, ok := entry["labels"].(map[string]any)
+	if !ok || labels["project_id"] != "7" || labels["task_id"] != "42" {
+		t.Errorf("expected ECS labels with project_id=7 and task_id=42, got %v", entry["labels"])
+	}
+}
+
+// ─────────────────────────────────────────────
+// Security Hardening Tests
+// ─────────────────────────────────────────────
+
+func TestLoadConfig_URLValidation(t *testing.T) {
+	// Unexpected / invalid URLs must fail
+	for _, badURL := range []string{"ftp://semaphore:3000", "not-a-url", "http://"} {
+		t.Setenv("SEMAPHORE_API_TOKEN", "tok")
+		t.Setenv("SEMAPHORE_URL", badURL)
+		t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
+
+		if _, err := LoadConfig(); err == nil {
+			t.Errorf("expected error for invalid SEMAPHORE_URL %q, got nil", badURL)
+		}
+	}
+
+	// Expected: valid https URL with trailing slash is normalized
+	t.Setenv("SEMAPHORE_API_TOKEN", "tok")
+	t.Setenv("SEMAPHORE_URL", "https://semaphore.example.com/")
+	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected error for valid https URL: %v", err)
+	}
+	if cfg.SemaphoreURL != "https://semaphore.example.com" {
+		t.Errorf("expected trailing slash trimmed, got %q", cfg.SemaphoreURL)
+	}
+}
+
+func TestCollector_UserEmailRedaction(t *testing.T) {
+	scrape := func(expose bool) string {
+		cfg := &Config{ExposeUserEmail: expose}
+		cache := NewCache(tempCacheFile(t))
+		cache.Set(&CachedData{
+			Users: []User{{ID: 1, Name: "Alice", Username: "alice", Email: "alice@example.com"}},
+		})
+		col := NewCollector(cfg, NewSemaphoreClient(cfg), cache)
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(col)
+
+		rec := httptest.NewRecorder()
+		promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		return rec.Body.String()
+	}
+
+	// False-positive guard: email must NOT appear when ExposeUserEmail is false
+	bodyRedacted := scrape(false)
+	if strings.Contains(bodyRedacted, "alice@example.com") {
+		t.Error("expected user email to be redacted when ExposeUserEmail is false")
+	}
+
+	// False-negative guard: email MUST appear when ExposeUserEmail is true
+	bodyExposed := scrape(true)
+	if !strings.Contains(bodyExposed, `email="alice@example.com"`) {
+		t.Errorf("expected user email to be exposed when ExposeUserEmail is true, got:\n%s", bodyExposed)
+	}
+}
+
+func TestHealthzEndpoint_DoesNotLeakInternalURL(t *testing.T) {
+	cfg := &Config{
+		SemaphoreURL: "http://127.0.0.1:1", // unreachable
+		APIToken:     "secret-token",
+		HTTPTimeout:  1 * time.Second,
+	}
+	client := NewSemaphoreClient(cfg)
+	cache := NewCache(tempCacheFile(t))
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	healthzHandler(client, cache).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "127.0.0.1:1") {
+		t.Errorf("healthz response leaked internal SemaphoreURL: %s", rec.Body.String())
+	}
+}
+
+func TestNewMux_SecurityHeaders(t *testing.T) {
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux := newMux(NewSemaphoreClient(cfg), NewCache(tempCacheFile(t)), []byte("<html></html>"))
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("expected X-Content-Type-Options=nosniff, got %q", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("expected X-Frame-Options=DENY, got %q", got)
+	}
+}
+
+func TestClient_TLSMinVersion(t *testing.T) {
+	client := NewSemaphoreClient(&Config{
+		SemaphoreURL:       "https://semaphore.example.com",
+		HTTPTimeout:        5 * time.Second,
+		InsecureSkipVerify: true,
+	})
+	tr, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatal("expected *http.Transport with non-nil TLSClientConfig")
+	}
+	if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Errorf("expected TLS MinVersion >= TLS 1.2, got %d", tr.TLSClientConfig.MinVersion)
+	}
+}
+
+// ─────────────────────────────────────────────
+// Comprehensive Coverage Tests (All Features)
+// ─────────────────────────────────────────────
+
+func TestLoadConfig_InvalidBool_UsesDefault(t *testing.T) {
+	t.Setenv("SEMAPHORE_API_TOKEN", "tok")
+	t.Setenv("INSECURE_SKIP_VERIFY", "maybe")
+	t.Setenv("EXPOSE_USER_EMAIL", "nope")
+	t.Setenv("CACHE_FILE", filepath.Join(t.TempDir(), "cache.json"))
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("unexpected LoadConfig error: %v", err)
+	}
+	// False-positive guard: invalid bool strings must not enable booleans
+	if cfg.InsecureSkipVerify {
+		t.Error("expected InsecureSkipVerify=false for invalid bool string")
+	}
+	if cfg.ExposeUserEmail {
+		t.Error("expected ExposeUserEmail=false for invalid bool string")
+	}
+}
+
+func TestCache_CorruptFileAndSaveFailure(t *testing.T) {
+	corruptPath := tempCacheFile(t)
+	if err := os.WriteFile(corruptPath, []byte("{not-valid-json"), 0600); err != nil {
+		t.Fatalf("failed to write corrupt cache file: %v", err)
+	}
+
+	// Unexpected input: corrupt cache file must not panic and must yield empty cache
+	c := NewCache(corruptPath)
+	if got := c.Get(); !got.LastUpdated.IsZero() {
+		t.Errorf("expected empty cache on corrupt file, got LastUpdated=%v", got.LastUpdated)
+	}
+
+	// Unexpected: saveToDisk to nonexistent directory still updates in-memory cache
+	badPath := filepath.Join(t.TempDir(), "missing-dir", "sub", "cache.json")
+	cBad := NewCache(badPath)
+	cBad.Set(&CachedData{Projects: []Project{{ID: 99, Name: "InMemory"}}})
+	if got := cBad.Get(); len(got.Projects) != 1 || got.Projects[0].Name != "InMemory" {
+		t.Errorf("expected in-memory cache to be updated even if disk save fails, got %+v", got.Projects)
+	}
+}
+
+func TestClient_GetUserAndEventsError(t *testing.T) {
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(User{ID: 5, Username: "ops", Admin: true})
+		case "/api/events":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client := NewSemaphoreClient(cfg)
+
+	user, err := client.GetUser()
+	if err != nil {
+		t.Fatalf("GetUser failed: %v", err)
+	}
+	if user.ID != 5 || user.Username != "ops" {
+		t.Errorf("unexpected user: %+v", user)
+	}
+
+	if _, err := client.GetEvents(10); err == nil {
+		t.Error("expected error when /api/events returns 500, got nil")
+	}
+}
+
+func TestCollector_RegisterAndDuplicate(t *testing.T) {
+	cfg := &Config{SemaphoreURL: "http://localhost:3000", HTTPTimeout: time.Second}
+	col := NewCollector(cfg, NewSemaphoreClient(cfg), NewCache(tempCacheFile(t)))
+
+	if err := col.Register(); err != nil {
+		t.Fatalf("expected initial Register() to succeed: %v", err)
+	}
+	t.Cleanup(func() {
+		prometheus.Unregister(col)
+	})
+
+	// False-positive guard: registering the same collector twice must fail
+	if err := col.Register(); err == nil {
+		t.Error("expected duplicate Register() to return an error, got nil")
+	}
+}
+
+func TestCollector_FetchAndCache_ProjectsErrorAndSubErrors(t *testing.T) {
+	// Case 1: GetProjects fails -> FetchAndCache returns error
+	_, errCfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	errCol := NewCollector(errCfg, NewSemaphoreClient(errCfg), NewCache(tempCacheFile(t)))
+	if err := errCol.FetchAndCache(); err == nil {
+		t.Error("expected FetchAndCache to fail when GetProjects fails")
+	}
+
+	// Case 2: Templates, Schedules, and Events fail -> FetchAndCache still succeeds
+	_, partialCfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/projects":
+			json.NewEncoder(w).Encode([]Project{{ID: 1, Name: "P1"}})
+		case "/api/project/1/tasks":
+			json.NewEncoder(w).Encode([]Task{{ID: 2, ProjectID: 1, Status: "running", Created: time.Now()}})
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	partialCfg.MaxEvents = 10
+	partialCache := NewCache(tempCacheFile(t))
+	partialCol := NewCollector(partialCfg, NewSemaphoreClient(partialCfg), partialCache)
+
+	if err := partialCol.FetchAndCache(); err != nil {
+		t.Fatalf("expected FetchAndCache to succeed despite sub-endpoint errors: %v", err)
+	}
+	if got := partialCache.Get(); len(got.Tasks) != 1 {
+		t.Errorf("expected 1 cached task, got %d", len(got.Tasks))
+	}
+}
+
+func TestCollector_Collect_EmptyCacheAndNilEventIDsAndRunningTask(t *testing.T) {
+	cfg := &Config{}
+	cache := NewCache(tempCacheFile(t))
+	col := NewCollector(cfg, NewSemaphoreClient(cfg), cache)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(col)
+
+	// Empty cache -> semaphore_up 0
+	recEmpty := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recEmpty.Body.String(), "semaphore_up 0") {
+		t.Errorf("expected semaphore_up 0 on empty cache, got:\n%s", recEmpty.Body.String())
+	}
+
+	// Running task (End == nil -> -1) + Event with nil pointer IDs
+	now := time.Now().UTC()
+	cache.Set(&CachedData{
+		Tasks: []Task{{ID: 7, ProjectID: 1, TemplateID: 2, Status: "running", Start: &now, End: nil, Created: now}},
+		Events: []Event{{ObjectType: "user", Description: "login", Created: now}},
+	})
+	recPop := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(recPop, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := recPop.Body.String()
+	if !strings.Contains(body, "semaphore_up 1") {
+		t.Errorf("expected semaphore_up 1 on populated cache, got:\n%s", body)
+	}
+	if !strings.Contains(body, `semaphore_task_duration_seconds{project_id="1",status="running",task_id="7",template_id="2",template_name=""} -1`) {
+		t.Errorf("expected running task duration -1, got:\n%s", body)
+	}
+	if !strings.Contains(body, `object_id=""`) || !strings.Contains(body, `user_id=""`) {
+		t.Errorf("expected empty string labels for nil event IDs, got:\n%s", body)
+	}
+}
+
+func TestHealthzEndpoint_EmptyUserReturns503(t *testing.T) {
+	_, cfg := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":0}`))
+	})
+	cache := NewCache(tempCacheFile(t))
+	cache.Set(&CachedData{})
+
+	rec := httptest.NewRecorder()
+	healthzHandler(NewSemaphoreClient(cfg), cache).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 when API returns user ID 0, got %d", rec.Code)
+	}
+	var resp healthStatus
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode healthz response: %v", err)
+	}
+	if resp.Checks["api_key_valid"].Status != "fail" {
+		t.Errorf("expected api_key_valid=fail, got %q", resp.Checks["api_key_valid"].Status)
+	}
+}
+
+func TestLogger_SetupAndAllLevelsAndWithGroup(t *testing.T) {
+	orig := slog.Default()
+	t.Cleanup(func() {
+		slog.SetDefault(orig)
+	})
+
+	for _, lvl := range []string{"debug", "warn", "error", "info", "unknown"} {
+		t.Setenv("LOG_LEVEL", lvl)
+		setupLogger()
+	}
+
+	var buf bytes.Buffer
+	h := newECSHandler(&buf, slog.LevelDebug).WithGroup("ignored")
+	logger := slog.New(h)
+
+	logger.Debug("dbg")
+	logger.Info("inf", "error", "boom")
+	logger.Warn("wrn")
+	logger.Error("err")
+
+	out := buf.String()
+	for _, want := range []string{`"level":"debug"`, `"level":"info"`, `"level":"warn"`, `"level":"error"`, `"message":"boom"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected log output to contain %s, got:\n%s", want, out)
+		}
 	}
 }

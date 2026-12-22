@@ -88,9 +88,9 @@ func (c *Cache) loadFromDisk() error {
 }
 
 func (c *Cache) saveToDisk(data *CachedData) error {
-	// Write to a temp file then rename for atomicity
+	// Write to a temp file with restrictive permissions then rename for atomicity
 	tmp := c.filePath + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,10 @@ func (c *Cache) saveToDisk(data *CachedData) error {
 		os.Remove(tmp)
 		return err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 
 	return os.Rename(tmp, c.filePath)
 }
